@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="id">
+
+<head>
+    <meta charset="UTF-8" />
+    <title>Remove BG by Picked Color</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <style>
+        body {
+            font-family: system-ui, sans-serif;
+            margin: 16px;
+        }
+
+        .row {
+            display: flex;
+            gap: 16px;
+            flex-wrap: wrap;
+            align-items: center;
+        }
+
+        canvas {
+            max-width: 100%;
+            border: 1px dashed #999;
+            border-radius: 8px;
+        }
+
+        .chip {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            padding: 6px 10px;
+            border: 1px solid #ccc;
+            border-radius: 999px;
+        }
+
+        #picked {
+            width: 18px;
+            height: 18px;
+            border-radius: 50%;
+            border: 1px solid #666;
+            display: inline-block;
+        }
+
+        .controls {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 12px;
+            align-items: center;
+        }
+
+        label {
+            font-size: 14px;
+        }
+
+        input[type="range"] {
+            width: 220px;
+        }
+
+        button {
+            padding: 8px 12px;
+            border-radius: 8px;
+            border: 1px solid #ccc;
+            background: #fff;
+            cursor: pointer;
+        }
+
+        button:disabled {
+            opacity: .5;
+            cursor: not-allowed;
+        }
+    </style>
+</head>
+
+<body>
+    <h1>Remove Background dari Warna yang Diambil</h1>
+    <div class="row">
+        <input type="file" id="file" accept="image/*">
+        <span class="chip">Warna dipilih: <span id="picked"></span> <code id="pickedHex">#—</code></span>
+    </div>
+
+    <div class="controls" style="margin-top:10px;">
+        <label>Toleransi <input type="range" id="tol" min="0" max="255" value="40"></label>
+        <span id="tolVal">40</span>
+        <label>Feather <input type="range" id="feather" min="0" max="10" value="1"></label>
+        <span id="featherVal">1</span>
+        <button id="process" disabled>Hapus Background</button>
+        <button id="download" disabled>Download PNG</button>
+    </div>
+
+    <p>Klik pada gambar untuk memilih warna background. Setelah itu tekan “Hapus Background”.</p>
+
+    <canvas id="cvs"></canvas>
+
+    <script>
+        const file = document.getElementById('file');
+        const cvs = document.getElementById('cvs');
+        const ctx = cvs.getContext('2d', { willReadFrequently: true });
+        const tol = document.getElementById('tol');
+        const tolVal = document.getElementById('tolVal');
+        const feather = document.getElementById('feather');
+        const featherVal = document.getElementById('featherVal');
+        const processBtn = document.getElementById('process');
+        const downloadBtn = document.getElementById('download');
+        const pickedSwatch = document.getElementById('picked');
+        const pickedHex = document.getElementById('pickedHex');
+
+        let img = new Image();
+        let hasImage = false;
+        let picked = null; // {r,g,b}
+
+        file.addEventListener('change', e => {
+            const f = e.target.files?.[0];
+            if (!f) return;
+            const url = URL.createObjectURL(f);
+            img.onload = () => {
+                cvs.width = img.naturalWidth;
+                cvs.height = img.naturalHeight;
+                ctx.clearRect(0, 0, cvs.width, cvs.height);
+                ctx.drawImage(img, 0, 0);
+                hasImage = true;
+                URL.revokeObjectURL(url);
+                processBtn.disabled = !picked;
+                downloadBtn.disabled = true;
+            };
+            img.src = url;
+        });
+
+        function toHex({ r, g, b }) {
+            const h = x => x.toString(16).padStart(2, '0');
+            return `#${h(r)}${h(g)}${h(b)}`;
+        }
+
+        cvs.addEventListener('click', e => {
+            if (!hasImage) return;
+            const rect = cvs.getBoundingClientRect();
+            const x = Math.floor((e.clientX - rect.left) * (cvs.width / rect.width));
+            const y = Math.floor((e.clientY - rect.top) * (cvs.height / rect.height));
+            const px = ctx.getImageData(x, y, 1, 1).data;
+            picked = { r: px[0], g: px[1], b: px[2] };
+            pickedSwatch.style.background = toHex(picked);
+            pickedHex.textContent = toHex(picked);
+            processBtn.disabled = false;
+        });
+
+        tol.addEventListener('input', () => tolVal.textContent = tol.value);
+        feather.addEventListener('input', () => featherVal.textContent = feather.value);
+
+        function rgbDist(r1, g1, b1, r2, g2, b2) {
+            const dr = r1 - r2, dg = g1 - g2, db = b1 - b2;
+            return Math.sqrt(dr * dr + dg * dg + db * db);
+        }
+
+        function gaussianBlurAlpha(imgData, radius) {
+            // Feather sederhana: blur kanal alpha dengan box blur berulang (approx. Gaussian)
+            if (radius <= 0) return imgData;
+            const { data, width, height } = imgData;
+            const A = new Uint8ClampedArray(width * height);
+            // copy alpha
+            for (let i = 0, j = 3; i < width * height; i++, j += 4) A[i] = data[j];
+            const tmp = new Uint8ClampedArray(A);
+
+            const passes = Math.min(3, radius); // 1–3 pass
+            const k = (radius * 2 + 1);
+
+            function blur1D(src, dst, w, h, horizontal = true) {
+                if (horizontal) {
+                    for (let y = 0; y < h; y++) {
+                        let sum = 0;
+                        let idx = y * w;
+                        for (let x = 0; x < w + radius; x++) {
+                            if (x < w) sum += src[idx + x];
+                            if (x >= k) sum -= src[idx + x - k];
+                            if (x >= radius) dst[idx + x - radius] = sum / Math.min(k, Math.min(x + 1, w - (x - k + 1)));
+                        }
+                    }
+                } else {
+                    for (let x = 0; x < w; x++) {
+                        let sum = 0;
+                        for (let y = 0; y < h + radius; y++) {
+                            if (y < h) sum += src[y * w + x];
+                            if (y >= k) sum -= src[(y - k) * w + x];
+                            if (y >= radius) dst[(y - radius) * w + x] = sum / Math.min(k, Math.min(y + 1, h - (y - k + 1)));
+                        }
+                    }
+                }
+            }
+
+            for (let p = 0; p < passes; p++) {
+                blur1D(A, tmp, width, height, true);
+                blur1D(tmp, A, width, height, false);
+            }
+
+            // Tulis balik alpha
+            for (let i = 0, j = 3; i < width * height; i++, j += 4) data[j] = A[i];
+            return imgData;
+        }
+
+        processBtn.addEventListener('click', () => {
+            if (!picked || !hasImage) return;
+
+            const t = Number(tol.value);
+            const f = Number(feather.value);
+
+            const imgData = ctx.getImageData(0, 0, cvs.width, cvs.height);
+            const d = imgData.data;
+
+            // Tandai piksel mirip warna → alpha 0, pakai falloff halus dekat ambang
+            for (let i = 0; i < d.length; i += 4) {
+                const r = d[i], g = d[i + 1], b = d[i + 2];
+                const dist = rgbDist(r, g, b, picked.r, picked.g, picked.b);
+
+                if (dist <= t) {
+                    // Linear falloff: makin dekat = makin transparan
+                    const a = d[i + 3];
+                    const factor = dist / t;              // 0..1
+                    const newA = Math.round(a * factor);  // 0 saat dist=0
+                    d[i + 3] = newA;
+                }
+            }
+
+            if (f > 0) gaussianBlurAlpha(imgData, f);
+
+            ctx.putImageData(imgData, 0, 0);
+            downloadBtn.disabled = false;
+        });
+
+        downloadBtn.addEventListener('click', () => {
+            const a = document.createElement('a');
+            a.download = 'removed-bg.png';
+            a.href = cvs.toDataURL('image/png');
+            a.click();
+        });
+    </script>
+</body>
+
+</html>
